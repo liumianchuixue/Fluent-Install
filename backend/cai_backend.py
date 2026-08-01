@@ -163,18 +163,18 @@ class CaiBackend:
         self.name_cache: Dict[str, str] = _global_name_cache  # 引用全局缓存
 
     async def __aenter__(self):
-        # 关键修复：
-        # 1. trust_env=False: 禁用 HTTP_PROXY/HTTPS_PROXY 环境变量，
-        #    避免系统设置了无效代理导致请求超时（浏览器自己管理代理，不读这些变量）
-        # 2. headers=BROWSER_DEFAULT_HEADERS: 使用浏览器级 UA，避免被服务器识别为爬虫
+        # 优化：
+        # 1. trust_env=True (默认): 保留读取 HTTP_PROXY/HTTPS_PROXY 环境变量
+        #    （有些网络环境必须通过代理才能访问外网，比如当前测试沙箱）
+        # 2. headers=BROWSER_DEFAULT_HEADERS: 使用浏览器级 UA，避免被服务器识别为爬虫工具
         # 3. follow_redirects=True: 自动跟随 301/302 重定向
-        # 4. timeout 默认值改为 60 秒（读写 + 连接）
+        # 4. 默认超时调大（大文件下载慢的情况下不会被过早掐断），读写 120s / 连接 20s
         self.client = httpx.AsyncClient(
             verify=False,
-            trust_env=False,
+            trust_env=True,
             headers=BROWSER_DEFAULT_HEADERS,
             follow_redirects=True,
-            timeout=httpx.Timeout(60.0, connect=15.0)
+            timeout=httpx.Timeout(120.0, connect=20.0)
         )
         return self
     
@@ -1123,37 +1123,65 @@ class CaiBackend:
         return builtin_repos + custom_repos
 
     # NEW: HTTP helper function for safe requests with retry mechanism
-# NEW: HTTP helper function for safe requests with retry mechanism
-    async def http_get_safe(self, url: str, timeout: int = None, max_retries: int = 3, retry_delay: float = 1.0, headers: Dict = None) -> httpx.Response | None:
-        """安全的HTTP GET请求，带错误处理和重试机制"""
+    async def http_get_safe(self, url: str, timeout: int = None, max_retries: int = 3, retry_delay: float = 1.0, headers: Dict = None, force_both_channels: bool = True) -> httpx.Response | None:
+        """安全的HTTP GET请求，带错误处理、重试机制，以及双通道 fallback。
+
+        Args:
+            force_both_channels: 每次重试内部先按默认配置（trust_env 代理），再强制直连 proxies={}。
+                                 在"浏览器能打开但程序超时"这种场景下可以自动覆盖坏的系统代理配置。
+        """
         if timeout is None:
             timeout = self.config.get("download_timeout", 30)
         last_exception = None
-        
+
+        channels = [
+            {"name": "系统代理默认", "extra_kwargs": {}},
+        ]
+        if force_both_channels:
+            channels.append({"name": "强制直连(proxies={})", "extra_kwargs": {"proxies": {}}})
+
         for attempt in range(max_retries):
-            try:
-                # Use different timeout strategies for different attempts
-                current_timeout = timeout if attempt == 0 else min(timeout * (attempt + 1), 60)
-                
-                # --- MODIFIED: Added headers support ---
-                response = await self.client.get(url, timeout=current_timeout, headers=headers)
-                if response.status_code == 200:
-                    if attempt > 0:  # Log successful retry
-                        self.log.info(f"HTTP请求在第 {attempt + 1} 次尝试后成功: {url}")
-                    return response
-                else:
-                    self.log.warning(f"HTTP请求失败，状态码: {response.status_code} - {url} (尝试 {attempt + 1}/{max_retries})")
-                    if response.status_code in [429, 503, 502, 504]:  # Retry on server errors
-                        if attempt < max_retries - 1:
-                            await asyncio.sleep(retry_delay * (attempt + 1))
-                            continue
-                    return None
-            except Exception as e:
-                last_exception = e
-                self.log.warning(f"HTTP请求异常: {e} - {url} (尝试 {attempt + 1}/{max_retries})")
-                if attempt < max_retries - 1:
-                    await asyncio.sleep(retry_delay * (attempt + 1))
-                    
+            for ch in channels:
+                try:
+                    # 每次重试逐步拉长超时（避免慢速网络被误杀）
+                    current_timeout = (
+                        timeout if attempt == 0 else min(timeout * (attempt + 1), 120)
+                    )
+
+                    kwargs = {
+                        "timeout": current_timeout,
+                        "headers": headers,
+                    }
+                    kwargs.update(ch["extra_kwargs"])
+
+                    response = await self.client.get(url, **kwargs)
+                    if response.status_code == 200:
+                        if attempt > 0 or ch["name"] != channels[0]["name"]:
+                            self.log.info(
+                                f"HTTP请求成功: {url} (尝试 {attempt + 1}/{max_retries}, "
+                                f"通道={ch['name']})"
+                            )
+                        return response
+                    else:
+                        self.log.warning(
+                            f"HTTP请求失败，状态码: {response.status_code} - {url} "
+                            f"(尝试 {attempt + 1}/{max_retries}, 通道={ch['name']})"
+                        )
+                        if response.status_code in [429, 503, 502, 504]:
+                            continue  # 试下一个通道
+                        return None
+                except Exception as e:
+                    last_exception = e
+                    self.log.warning(
+                        f"HTTP请求异常: {e} - {url} "
+                        f"(尝试 {attempt + 1}/{max_retries}, 通道={ch['name']})"
+                    )
+                    continue
+
+            # 一轮所有通道都失败，等待后再重试
+            if attempt < max_retries - 1:
+                await asyncio.sleep(retry_delay * (attempt + 1))
+
         if last_exception:
             self.log.debug(f"HTTP请求最终失败: {url} - {last_exception}")
         return None
@@ -1247,15 +1275,33 @@ class CaiBackend:
                     return cache_content.get('data', {})
             except:
                 pass
-        try:
-            response = await self.client.get("https://api.993499094.xyz/appaccesstokens.json", timeout=30)
-            if response.status_code == 200:
-                data = response.json()
-                async with aiofiles.open(cache_file, 'w', encoding='utf-8') as f:
-                    await f.write(json.dumps({"timestamp": current_time, "data": data}, ensure_ascii=False))
-                return data
-        except Exception:
-            pass
+
+        # 同 Sudama：双通道 + 更大超时
+        channels = [
+            {"name": "系统代理", "extra_kwargs": {}},
+            {"name": "强制直连", "extra_kwargs": {"proxies": {}}},
+        ]
+        last_exc = None
+        for attempt in range(2):
+            for ch in channels:
+                try:
+                    response = await self.client.get(
+                        "https://api.993499094.xyz/appaccesstokens.json",
+                        timeout=httpx.Timeout(120.0, connect=20.0),
+                        **ch["extra_kwargs"]
+                    )
+                    if response.status_code == 200:
+                        data = response.json()
+                        async with aiofiles.open(cache_file, 'w', encoding='utf-8') as f:
+                            await f.write(json.dumps({"timestamp": current_time, "data": data}, ensure_ascii=False))
+                        return data
+                except Exception as e:
+                    last_exc = e
+                    continue
+            if attempt == 0:
+                await asyncio.sleep(3)
+        if last_exc:
+            self.log.debug(f"_get_cached_app_tokens 最终失败: {last_exc}")
         return {}
 
     async def _get_app_info_via_token(self, appid: str, token: str) -> Dict | None:
@@ -1858,58 +1904,87 @@ class CaiBackend:
 
         # 2. 下载新数据
         url = "https://api.993499094.xyz/depotkeys.json"
-        
-        # 实现重试机制
+
+        # 实现重试机制 + 双通道 fallback
+        # depotkeys.json 文件约 16MB+，代理网络下载速度 100-200 KB/s 时需 80-160 秒，
+        # 这里给 300 秒绝对安全上限。此外，部分环境系统代理是坏的/没开，
+        # 所以每次重试都先走系统代理（trust_env=True），不行再强制直连（proxies={}）。
         max_retries = 3
         retry_delay = 5
-        
-        for attempt in range(max_retries):
-            try:
-                self.log.info(f"正在从 Sudama API ({url}) 下载全量密钥库... (尝试 {attempt + 1}/{max_retries})")
-                # 减少超时时间，避免长时间等待
-                response = await self.client.get(url, timeout=60)
-                response.raise_for_status()
-                
-                data = response.json()
-                
-                if not isinstance(data, dict):
-                    self.log.error("API 返回的数据格式不正确 (应为 JSON 对象)")
-                    return {}
+        # 双通道：先按默认配置 (trust_env=True 读取环境变量代理)，再强制直连 proxies={}
+        # 用 dict 传参数给 client.get，避免创建多个 AsyncClient
+        channels = [
+            {"name": "系统代理(trust_env默认)", "extra_kwargs": {}},
+            {"name": "强制直连(proxies={})", "extra_kwargs": {"proxies": {}}},
+        ]
 
-                # 3. 写入缓存
-                cache_data = {
-                    "timestamp": current_time,
-                    "data": data
-                }
-                async with aiofiles.open(cache_file, 'w', encoding='utf-8') as f:
-                    await f.write(json.dumps(cache_data, ensure_ascii=False))
-                
-                self.log.info(f"密钥库下载完成并缓存，共 {len(data)} 条数据。")
-                return data
-                
-            except Exception as e:
-                self.log.warning(f"第 {attempt + 1} 次下载 Sudama 数据失败: {str(e)[:200]}...")
-                
-                if attempt < max_retries - 1:
-                    self.log.info(f"等待 {retry_delay} 秒后重试...")
-                    await asyncio.sleep(retry_delay)
-                    retry_delay *= 2  # 指数退避
-                else:
-                    self.log.error(f"下载 Sudama 数据失败，所有重试都失败了")
-                    
-                # 下载失败时的兜底：如果有过期的缓存，尽量使用过期的
-                if cache_file.exists():
-                    try:
-                        self.log.warning("网络获取失败，尝试使用旧的本地缓存...")
-                        async with aiofiles.open(cache_file, 'r', encoding='utf-8') as f:
-                            cached_data = json.loads(await f.read())
-                            if cached_data.get('data'):
-                                self.log.info(f"使用旧的本地缓存成功，数据更新时间: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(cached_data.get('timestamp', 0)))}")
-                                return cached_data.get('data', {})
-                    except Exception as cache_error:
-                        self.log.warning(f"使用旧的本地缓存也失败了: {cache_error}")
-                        
-                return {}
+        for attempt in range(max_retries):
+            for ch_i, channel in enumerate(channels):
+                try:
+                    self.log.info(
+                        f"正在从 Sudama API 下载全量密钥库... "
+                        f"(尝试 {attempt + 1}/{max_retries}, 通道 {ch_i + 1}/2: {channel['name']})"
+                    )
+                    # 🔧 大文件超时放大到 300 秒（连接 30s / 读写 300s）
+                    response = await self.client.get(
+                        url,
+                        timeout=httpx.Timeout(300.0, connect=30.0),
+                        **channel["extra_kwargs"]
+                    )
+                    response.raise_for_status()
+
+                    self.log.info(f"Sudama 响应头大小确认: Content-Length={response.headers.get('Content-Length', '未知')}, "
+                                  f"实际接收={len(response.content)} bytes")
+                    data = response.json()
+
+                    if not isinstance(data, dict):
+                        self.log.error("API 返回的数据格式不正确 (应为 JSON 对象)")
+                        return {}
+
+                    # 3. 写入缓存
+                    cache_data = {
+                        "timestamp": current_time,
+                        "data": data
+                    }
+                    async with aiofiles.open(cache_file, 'w', encoding='utf-8') as f:
+                        await f.write(json.dumps(cache_data, ensure_ascii=False))
+
+                    self.log.info(f"密钥库下载完成并缓存，共 {len(data)} 条数据。")
+                    return data
+
+                except Exception as e:
+                    err_msg = str(e)[:200]
+                    self.log.warning(
+                        f"第 {attempt + 1} 次尝试(通道 {ch_i + 1}/2: {channel['name']}) "
+                        f"下载 Sudama 数据失败: {err_msg}..."
+                    )
+                    # 如果是最后一个通道，再打印完整错误以便排查
+                    if ch_i == len(channels) - 1 and attempt == max_retries - 1:
+                        self.log.debug(f"Sudama 下载最终失败完整栈: {self.stack_error(e)}")
+                    # 通道间不用等待（快速切换），重试轮次间指数退避
+
+            # 本轮两个通道都失败，进入下一轮重试前等待（指数退避）
+            if attempt < max_retries - 1:
+                wait_s = retry_delay * (2 ** attempt)
+                self.log.info(f"等待 {wait_s} 秒后重试...")
+                await asyncio.sleep(wait_s)
+
+        # 所有重试都失败了
+        self.log.error(f"下载 Sudama 数据失败（所有重试 × 双通道均失败）")
+
+        # 下载失败时的兜底：如果有过期的缓存，尽量使用过期的
+        if cache_file.exists():
+            try:
+                self.log.warning("网络获取失败，尝试使用旧的本地缓存...")
+                async with aiofiles.open(cache_file, 'r', encoding='utf-8') as f:
+                    cached_data = json.loads(await f.read())
+                    if cached_data.get('data'):
+                        self.log.info(f"使用旧的本地缓存成功，数据更新时间: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(cached_data.get('timestamp', 0)))}")
+                        return cached_data.get('data', {})
+            except Exception as cache_error:
+                self.log.warning(f"使用旧的本地缓存也失败了: {cache_error}")
+
+        return {}
 
 
 # --- SUDAMA REPO START ---
