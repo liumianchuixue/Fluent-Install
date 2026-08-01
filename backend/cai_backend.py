@@ -40,6 +40,16 @@ CAIGAMES_HEADERS = {
     "Accept": "application/json"
 }
 
+# 通用浏览器级别 headers，避免被服务器识别为爬虫/工具
+BROWSER_DEFAULT_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36",
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7",
+    "Accept-Encoding": "gzip, deflate, br",
+    "Cache-Control": "no-cache",
+    "Pragma": "no-cache",
+}
+
 # --- MODIFIED: Added Custom_Repos setting ---
 DEFAULT_CONFIG = {
     "Github_Personal_Token": "",
@@ -153,7 +163,19 @@ class CaiBackend:
         self.name_cache: Dict[str, str] = _global_name_cache  # 引用全局缓存
 
     async def __aenter__(self):
-        self.client = httpx.AsyncClient(verify=False, trust_env=True)
+        # 关键修复：
+        # 1. trust_env=False: 禁用 HTTP_PROXY/HTTPS_PROXY 环境变量，
+        #    避免系统设置了无效代理导致请求超时（浏览器自己管理代理，不读这些变量）
+        # 2. headers=BROWSER_DEFAULT_HEADERS: 使用浏览器级 UA，避免被服务器识别为爬虫
+        # 3. follow_redirects=True: 自动跟随 301/302 重定向
+        # 4. timeout 默认值改为 60 秒（读写 + 连接）
+        self.client = httpx.AsyncClient(
+            verify=False,
+            trust_env=False,
+            headers=BROWSER_DEFAULT_HEADERS,
+            follow_redirects=True,
+            timeout=httpx.Timeout(60.0, connect=15.0)
+        )
         return self
     
     async def __aexit__(self, exc_type, exc_val, exc_tb):
