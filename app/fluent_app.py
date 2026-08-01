@@ -4337,25 +4337,39 @@ class SearchPage(ScrollArea):
             return
 
         async def _fetch():
-            try:
-                async with CaiBackend() as backend:
-                    r = await backend.client.get(
-                        "https://store.steampowered.com/api/featuredcategories",
-                        params={"cc": "cn", "l": "schinese"},
-                        timeout=15
-                    )
-                    data = r.json()
-                    games = []
-                    for section in ["top_sellers", "new_releases", "specials"]:
-                        items = data.get(section, {}).get("items", [])
-                        for item in items:
-                            appid = str(item.get("id", ""))
-                            name = item.get("name", "")
-                            if appid and name and not any(g["appid"] == appid for g in games):
-                                games.append({"appid": appid, "name": name})
-                    return games
-            except Exception:
-                return []
+            # Steam API 在国内网络不稳定，CN 失败时尝试 US 兜底
+            regions = [
+                {"cc": "cn", "l": "schinese"},
+                {"cc": "us", "l": "english"},
+            ]
+            last_err = None
+            for region in regions:
+                try:
+                    async with CaiBackend() as backend:
+                        r = await backend.client.get(
+                            "https://store.steampowered.com/api/featuredcategories",
+                            params=region,
+                            timeout=45
+                        )
+                        r.raise_for_status()
+                        data = r.json()
+                        games = []
+                        for section in ["top_sellers", "new_releases", "specials"]:
+                            items = data.get(section, {}).get("items", [])
+                            for item in items:
+                                appid = str(item.get("id", ""))
+                                name = item.get("name", "")
+                                if appid and name and not any(g["appid"] == appid for g in games):
+                                    games.append({"appid": appid, "name": name})
+                        if games:
+                            return games
+                except Exception as e:
+                    last_err = e
+                    continue
+            if last_err:
+                # 静默失败，外层返回空列表
+                pass
+            return []
 
         if hasattr(self, '_rec_worker') and self._rec_worker and self._rec_worker.isRunning():
             return
